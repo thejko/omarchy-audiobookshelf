@@ -55,9 +55,11 @@ one. No Python packages, no build step, and nothing fetched at install time.
 
 `bin/absd.py` is a background daemon that owns mpv and one Audiobookshelf
 session. The bar widget starts it on demand and talks to it over a unix socket
-at `$XDG_RUNTIME_DIR/abs/control.sock`, mode 600. No systemd unit, no root, no
-sudo, and no second Quickshell process. It reaches one host, the server you
-enter.
+at `$XDG_RUNTIME_DIR/abs/control.sock`, mode 600. It reaches one host, the
+server you enter.
+
+No sudo or pkexec is required. There is no systemd unit, no root, and no
+second Quickshell process.
 
 Your API token is stored in `~/.config/abs/config` at mode 600, and only when
 you press Connect. You type it into the panel, so the shell handles it once on

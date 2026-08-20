@@ -103,7 +103,7 @@ Panel {
         else if (event.key === Qt.Key_BracketRight) { root.abs.chapterNext(); event.accepted = true }
       }
 
-      Setup {
+      Connect {
         id: setupView
         anchors.left: parent.left
         anchors.right: parent.right
