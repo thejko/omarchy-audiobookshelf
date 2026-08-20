@@ -6,10 +6,11 @@ sync, and exposes a JSON-lines control socket for the CLI and the Quickshell
 plugin. mpv sees the whole book as a single continuous stream via a lazy EDL,
 so mpv's position is the book position and no offset math is needed anywhere.
 
-The API token stays inside this process. Nothing it writes, spawns, or answers
-carries the credential: mpv gets a bearer header over its own IPC socket, the
-EDL and the cover addresses the shell sees are bare, and any helper the daemon
-runs is handed a local path.
+The API token is in nothing this daemon writes, spawns, or answers with. It
+reaches mpv as a bearer header over mpv's own IPC socket, so the EDL and the
+cover addresses the shell sees carry no credential and every helper the daemon
+runs is handed a local path. While a book is loaded mpv holds the token in
+memory, behind a mode 600 socket in a directory only its owner can enter.
 """
 
 import concurrent.futures
@@ -18,6 +19,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -46,9 +48,42 @@ MIME_TYPES = [
 SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000,
                 44100, 48000, 64000, 88200, 96000, 176400, 192000)
 
+# Cover art is a JPEG. Anything past this is not one, and reading it would
+# only give a hostile or broken server a way to fill this process's memory.
+MAX_COVER = 8 << 20
+
 
 def log(*a):
     print("[absd]", *a, file=sys.stderr, flush=True)
+
+
+def scrub(text, secret):
+    """Keep a credential out of anything the daemon logs or answers with."""
+    return str(text).replace(secret, "<token>") if secret else str(text)
+
+
+def origin(url):
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme, parts.netloc
+
+
+class SameOriginAuth(urllib.request.HTTPRedirectHandler):
+    """Drop the bearer header when a redirect leaves the server's origin.
+
+    urllib copies a request's headers onto the redirected request without
+    looking at where it is going, so a server that answered with a 302 to
+    somewhere else would be handing that host the API token.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and origin(newurl) != origin(req.full_url):
+            new.headers = {k: v for k, v in new.headers.items()
+                           if k.lower() != "authorization"}
+        return new
+
+
+OPENER = urllib.request.build_opener(SameOriginAuth)
 
 
 def rate_from_timebase(timebase):
@@ -145,7 +180,7 @@ class Abs:
         req.add_header("Authorization", "Bearer " + self.token)
         if data:
             req.add_header("Content-Type", "application/json")
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with OPENER.open(req, timeout=timeout) as r:
             raw = r.read()
         if not raw:
             return None
@@ -172,12 +207,17 @@ class Abs:
         return self.base + content_url
 
     def head_bytes(self, content_url, length, offset=0):
-        """Read the front of a track, authenticated by header."""
+        """Read the front of a track, authenticated by header.
+
+        Range is a request, not an instruction, so the read is capped too. A
+        server that ignored it would otherwise hand back the whole book, and
+        an audiobook file runs to hundreds of megabytes.
+        """
         req = urllib.request.Request(self.base + content_url)
         req.add_header("Authorization", "Bearer " + self.token)
         req.add_header("Range", "bytes=%d-%d" % (offset, offset + length - 1))
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return r.read()
+        with OPENER.open(req, timeout=10) as r:
+            return r.read(length)
 
     def open_session(self, item_id, episode_id=None):
         path = "/api/items/%s/play" % item_id
@@ -222,8 +262,8 @@ class Abs:
             req = urllib.request.Request(
                 self.base + "/api/items/%s/cover?format=jpeg" % item_id)
             req.add_header("Authorization", "Bearer " + self.token)
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                data = r.read()
+            with OPENER.open(req, timeout=timeout) as r:
+                data = r.read(MAX_COVER)
             if not data:
                 return None
             tmp = path + ".tmp"
@@ -552,7 +592,10 @@ class Daemon:
         return self.probe_head(track)
 
     def probe_head(self, track, span=1 << 20):
-        path = os.path.join(RUNDIR, "probe.tmp")
+        # A fresh name per probe: two plays arriving together would otherwise
+        # truncate or unlink each other's input.
+        fd, path = tempfile.mkstemp(prefix="probe.", suffix=".tmp", dir=RUNDIR)
+        os.close(fd)
         try:
             data = self.abs.head_bytes(track["contentUrl"], span)
             if data[:3] == b"ID3" and len(data) >= 10:
@@ -561,8 +604,10 @@ class Daemon:
                 size = 0
                 for byte in data[6:10]:
                     size = (size << 7) | (byte & 0x7F)
-                if 10 + size >= len(data):
-                    data = self.abs.head_bytes(track["contentUrl"], span, 10 + size)
+                # v2.4 may repeat the header as a footer after the tag.
+                skip = 10 + size + (10 if data[5] & 0x10 else 0)
+                if skip >= len(data):
+                    data = self.abs.head_bytes(track["contentUrl"], span, skip)
             write_private(path, data)
             out = subprocess.run(
                 ["ffprobe", "-v", "error", "-select_streams", "a:0",
@@ -651,9 +696,9 @@ class Daemon:
         except Exception as e:
             with self.lock:
                 self.loading = False
-            log("play failed:", e)
+            log("play failed:", scrub(e, self.token))
             self.push_state()
-            return False, str(e)
+            return False, scrub(e, self.token)
 
     def restart_mpv_with(self, edl, opts):
         """Restart for a build whose loadfile ignores the options argument.
@@ -680,7 +725,8 @@ class Daemon:
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, start_new_session=True)
         self.mpv = Mpv(MPV_SOCK)
-        self.mpv.connect()
+        if not self.mpv.connect():
+            raise RuntimeError("mpv IPC unavailable after restart")
         self.mpv.on_event = self.on_mpv_event
         self.apply_auth()
         for i, prop in enumerate(
@@ -897,6 +943,14 @@ class Daemon:
         token = (token or "").strip()
         if not url or not token:
             return {"ok": False, "error": "Enter both a server address and an API token."}
+        # http.client puts the offending value in the exception it raises for
+        # a header it cannot send, and this method answers with that text.
+        # Catch a pasted line break here instead, where the token is not in
+        # the message.
+        if not token.isascii() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in token):
+            return {"ok": False, "error":
+                    "That token has a line break or another character a request "
+                    "cannot carry. Paste it again without the surrounding text."}
 
         probe = Abs(url, token)
         try:
@@ -910,23 +964,30 @@ class Daemon:
                         "include it, for example https://host/audiobookshelf." % url}
             return {"ok": False, "error": "The server answered HTTP %d." % e.code}
         except Exception as e:
-            return {"ok": False, "error": "Cannot reach %s (%s)." % (url, e)}
+            return {"ok": False, "error": "Cannot reach %s (%s)." % (url, scrub(e, token))}
 
         if not isinstance(me, dict) or not me.get("id"):
             return {"ok": False, "error": "That address answered, but not like Audiobookshelf."}
 
         save_config(url, token)
+        self.unload_book()
         with self.lock:
             self.base, self.token = url, token
             self.abs = probe
-        # A running mpv still holds the old header.
         self.apply_auth()
         log("configured for", url, "as", me.get("username") or "?")
         self.push_state()
         return {"ok": True, "user": me.get("username") or ""}
 
-    def sign_out(self):
-        """Forget the server. Closes the open session first so nothing is lost."""
+    def unload_book(self):
+        """Close the session and take the current book off mpv.
+
+        Signing out and changing servers both come through here, and the
+        second is why it exists: mpv opens the rest of an EDL lazily, so a
+        book left loaded across a credential change would send the new
+        server's token to the host the old EDL points at. The file goes too,
+        since it names every path in the library.
+        """
         with self.lock:
             if self.abs is not None:
                 self.tick_listen()
@@ -938,6 +999,15 @@ class Daemon:
             self.chapters = []
             self.position = self.duration = 0.0
             self.paused = True
+        try:
+            os.unlink(os.path.join(RUNDIR, "book.edl"))
+        except OSError:
+            pass
+
+    def sign_out(self):
+        """Forget the server. Closes the open session first so nothing is lost."""
+        self.unload_book()
+        with self.lock:
             self.base = self.token = None
             self.abs = None
         self.apply_auth()
@@ -969,12 +1039,15 @@ class Daemon:
         server costs the list its artwork, not its books.
         """
         items = [i for i in items if i.get("id")]
-        if not items:
-            return []
+        # Held rather than read through self, so a sign-out arriving while
+        # this runs costs the list its artwork instead of raising.
+        client = self.abs
+        if not items or client is None:
+            return [self.brief(i) for i in items]
         covers = {}
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
         try:
-            jobs = {i["id"]: pool.submit(self.abs.cover, i["id"], 8) for i in items}
+            jobs = {i["id"]: pool.submit(client.cover, i["id"], 8) for i in items}
             deadline = time.time() + 12.0
             for item_id, job in jobs.items():
                 try:

@@ -60,13 +60,21 @@ sudo, and no second Quickshell process. It reaches one host, the server you
 enter.
 
 Your API token is stored in `~/.config/abs/config` at mode 600, and only when
-you press Connect. It travels to the daemon over the socket rather than as a
-command-line argument, and it stops there: the daemon is the only thing that
-holds it. mpv is given a bearer header over its own IPC socket, so the playback
-EDL under `$XDG_RUNTIME_DIR` carries bare addresses. Cover art reaches the bar
-widget as a path to a file the daemon has already fetched, so the shell never
-handles a credential either. `ffprobe`, on the one path that still runs it, is
-handed a local file. Nothing reads the token back out.
+you press Connect. You type it into the panel, so the shell handles it once on
+the way in. After that it travels over the control socket, and the daemon never
+sends it back.
+
+It is never a command-line argument. mpv is given a bearer header over its own
+IPC socket, so the playback EDL under `$XDG_RUNTIME_DIR` holds bare addresses
+and is written mode 600. Cover art reaches the bar widget as a path to a file
+the daemon has already fetched. `ffprobe`, on the one path that still runs it,
+is handed a local file. A redirect away from your server's origin gets the
+request without the header.
+
+While a book is loaded, mpv holds the token in memory and will hand it to
+anything that can talk to `$XDG_RUNTIME_DIR/abs/mpv.sock`. That socket is mode
+600 inside a directory only you can enter, the same reach as the config file
+itself. Signing out deletes the token and unloads the book.
 
 `bin/abs-mini-geom` calls `hyprctl` to float and place the mini player window,
 because a plugin cannot ship a Hyprland window rule. It touches that one window.
