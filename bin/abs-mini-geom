@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Remember the Audiobookshelf mini player's size and position.
+
+Wayland clients cannot place themselves, so geometry is restored through
+Hyprland's Lua dispatchers. Omarchy's Hyprland takes `hyprctl dispatch` as a
+Lua expression, and window.resize/move want the dimensions in x and y.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+STATE = os.path.expanduser("~/.local/state/abs-omarchy")
+GEOM = os.path.join(STATE, "mini-geom.json")
+MATCH = 'title:^(Audiobookshelf)$'
+TITLE = "Audiobookshelf"
+
+
+def window():
+    try:
+        out = subprocess.run(["hyprctl", "clients", "-j"],
+                             capture_output=True, text=True, timeout=10).stdout
+        for c in json.loads(out):
+            if c.get("title") == TITLE:
+                return c
+    except Exception:
+        pass
+    return None
+
+
+def dispatch(expr):
+    subprocess.run(["hyprctl", "dispatch", expr],
+                   capture_output=True, text=True, timeout=10)
+
+
+def save():
+    c = window()
+    if not c:
+        return 1
+    # A tiled window's geometry is the layout's, not the user's choice.
+    if not c.get("floating"):
+        return 1
+    x, y = c["at"]
+    w, h = c["size"]
+    if w < 80 or h < 80:
+        return 1
+    os.makedirs(STATE, exist_ok=True)
+    tmp = GEOM + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump({"x": x, "y": y, "w": w, "h": h}, fh)
+    os.replace(tmp, GEOM)
+    return 0
+
+
+def wait_for_window(timeout=4.0):
+    """Hyprland maps the window a beat after Quickshell creates it."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        c = window()
+        if c:
+            return c
+        time.sleep(0.15)
+    return None
+
+
+def restore():
+    c = wait_for_window()
+    if not c:
+        return 1
+
+    # A plugin cannot ship a Hyprland window rule, so the card floats itself
+    # rather than every user having to add one to their own config. `float`
+    # toggles, so it is only dispatched when the window is actually tiled;
+    # anyone who already has a rule for it lands here already floating.
+    if not c.get("floating"):
+        dispatch('hl.dsp.window.float({ window = "%s" })' % MATCH)
+
+    try:
+        with open(GEOM) as fh:
+            g = json.load(fh)
+    except (FileNotFoundError, ValueError):
+        return 0
+    dispatch('hl.dsp.window.resize({ exact = true, x = %d, y = %d, window = "%s" })'
+             % (int(g["w"]), int(g["h"]), MATCH))
+    dispatch('hl.dsp.window.move({ exact = true, x = %d, y = %d, window = "%s" })'
+             % (int(g["x"]), int(g["y"]), MATCH))
+    return 0
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "show"
+    if cmd == "save":
+        sys.exit(save())
+    if cmd == "restore":
+        sys.exit(restore())
+    try:
+        print(open(GEOM).read())
+    except FileNotFoundError:
+        print("no saved geometry")

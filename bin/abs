@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""abs: control the Audiobookshelf player on Omarchy."""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+RUNDIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "abs")
+CTRL = os.path.join(RUNDIR, "control.sock")
+# The daemon sits next to this script inside the plugin, so the pair travels
+# together and a symlink on PATH still resolves to the real directory.
+DAEMON = os.path.join(os.path.dirname(os.path.realpath(__file__)), "absd.py")
+
+
+def connect(autostart=True):
+    for attempt in range(2):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(CTRL)
+            return s
+        except OSError:
+            if not autostart or attempt:
+                break
+            subprocess.Popen([sys.executable, DAEMON],
+                             stdout=subprocess.DEVNULL,
+                             stderr=open(os.path.join(RUNDIR if os.path.isdir(RUNDIR) else "/tmp",
+                                                      "absd.log"), "a"),
+                             start_new_session=True)
+            for _ in range(60):
+                time.sleep(0.1)
+                if os.path.exists(CTRL):
+                    break
+    print("abs: cannot reach the daemon", file=sys.stderr)
+    sys.exit(1)
+
+
+def call(cmd, **args):
+    s = connect()
+    s.sendall((json.dumps({"cmd": cmd, "args": args}) + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    if not buf.strip():
+        return {"ok": False, "error": "no response"}
+    r = json.loads(buf.split(b"\n", 1)[0])
+    if r.get("error") == "not configured":
+        print("abs: not set up yet. Run `abs setup`.", file=sys.stderr)
+        sys.exit(1)
+    return r
+
+
+def hms(t):
+    t = int(t or 0)
+    h, m, s = t // 3600, (t % 3600) // 60, t % 60
+    return "%d:%02d:%02d" % (h, m, s) if h else "%d:%02d" % (m, s)
+
+
+def setup(rest):
+    """Point the player at a server. The token is never echoed or shown back."""
+    import getpass
+
+    st = call("status").get("state", {})
+    if st.get("configured"):
+        print("Currently set up for %s." % st.get("serverUrl", "?"))
+
+    url = rest[0] if rest else input("Audiobookshelf address: ").strip()
+    if not url:
+        print("abs: no address given", file=sys.stderr)
+        return 1
+
+    if sys.stdin.isatty():
+        print("Create a token in Audiobookshelf under Settings -> Users -> "
+              "your user -> API Token.")
+        token = getpass.getpass("API token: ").strip()
+    else:
+        token = sys.stdin.read().strip()
+
+    r = call("setconfig", url=url, token=token)
+    if not r.get("ok"):
+        print("abs: %s" % r.get("error", "setup failed"), file=sys.stderr)
+        return 1
+    who = r.get("user")
+    print("Set up%s. Run `abs pick` to start a book." % (" as %s" % who if who else ""))
+    return 0
+
+
+def sign_out():
+    call("signout")
+    print("Signed out. The API token has been deleted.")
+    return 0
+
+
+def show_status():
+    st = call("status").get("state", {})
+    if not st.get("configured"):
+        print("not set up. Run `abs setup`.")
+        return
+    if not st.get("loaded"):
+        print("nothing loaded")
+        return
+    icon = "▶" if st["playing"] else "❚❚"
+    print("%s  %s" % (icon, st["title"]))
+    if st["author"]:
+        print("   %s" % st["author"])
+    pos, dur = st["position"], st["duration"]
+    pct = (pos / dur * 100) if dur else 0
+    width = 30
+    filled = int(width * pct / 100)
+    print("   [%s%s] %.1f%%" % ("#" * filled, "-" * (width - filled), pct))
+    print("   %s / %s   left %s   %sx" % (hms(pos), hms(dur), hms(dur - pos), st["speed"]))
+    if st["chapterCount"]:
+        print("   ch %d/%d  %s" % (st["chapterIndex"] + 1, st["chapterCount"],
+                                   st["chapterTitle"]))
+    if st.get("sleepRemaining"):
+        print("   sleep in %s" % hms(st["sleepRemaining"]))
+
+
+def list_items(items):
+    for i, it in enumerate(items, 1):
+        print("%2d. %s" % (i, it["title"]))
+        line = "    %s" % (it["author"] or "")
+        if it.get("duration"):
+            line += "  (%s)" % hms(it["duration"])
+        print(line)
+    return items
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv:
+        return show_status()
+    cmd, rest = argv[0], argv[1:]
+
+    if cmd in ("setup", "login"):
+        sys.exit(setup(rest))
+
+    if cmd in ("signout", "logout"):
+        sys.exit(sign_out())
+
+    if cmd in ("status", "st"):
+        return show_status()
+
+    if cmd in ("continue", "cont", "c"):
+        items = call("continue").get("items", [])
+        if not items:
+            print("nothing in progress")
+            return
+        list_items(items)
+        return
+
+    if cmd == "pick":
+        items = call("continue").get("items", [])
+        if not items:
+            print("nothing in progress")
+            return
+        list_items(items)
+        try:
+            n = int(input("\nplay # "))
+        except (ValueError, EOFError, KeyboardInterrupt):
+            return
+        if 1 <= n <= len(items):
+            r = call("play", itemId=items[n - 1]["id"])
+            if not r.get("ok"):
+                print("failed:", r.get("error"))
+            else:
+                show_status()
+        return
+
+    if cmd == "search":
+        q = " ".join(rest)
+        items = call("search", q=q).get("items", [])
+        if not items:
+            print("no matches")
+            return
+        list_items(items)
+        try:
+            n = int(input("\nplay # "))
+        except (ValueError, EOFError, KeyboardInterrupt):
+            return
+        if 1 <= n <= len(items):
+            call("play", itemId=items[n - 1]["id"])
+            show_status()
+        return
+
+    if cmd == "play":
+        if not rest:
+            print("usage: abs play <itemId>")
+            return
+        r = call("play", itemId=rest[0])
+        if not r.get("ok"):
+            print("failed:", r.get("error"))
+        else:
+            show_status()
+        return
+
+    simple = {
+        "toggle": ("toggle", {}), "pause": ("pause", {}), "resume": ("resume", {}),
+        "play-pause": ("toggle", {}), "stop": ("stop", {}), "quit": ("quit", {}),
+        "next": ("chapnext", {}), "prev": ("chapprev", {}),
+    }
+    if cmd in simple:
+        c, a = simple[cmd]
+        call(c, **a)
+        if cmd not in ("quit", "stop"):
+            time.sleep(0.3)
+            show_status()
+        return
+
+    if cmd in ("ff", "forward"):
+        call("seek", delta=float(rest[0]) if rest else 30)
+        time.sleep(0.3); return show_status()
+    if cmd in ("rw", "back", "rewind"):
+        call("seek", delta=-(float(rest[0]) if rest else 30))
+        time.sleep(0.3); return show_status()
+    if cmd == "seek":
+        call("seekto", pos=float(rest[0])); time.sleep(0.3); return show_status()
+    if cmd == "speed":
+        if not rest:
+            print(call("status").get("state", {}).get("speed"))
+            return
+        call("speed", value=float(rest[0])); time.sleep(0.2); return show_status()
+    if cmd == "chapter":
+        if not rest:
+            chs = call("chapters").get("chapters", [])
+            cur = call("status").get("state", {}).get("chapterIndex", -1)
+            for i, c in enumerate(chs):
+                print("%s%3d. %-8s %s" % (">" if i == cur else " ", i + 1,
+                                          hms(c["start"]), c["title"]))
+            return
+        call("chapter", index=int(rest[0]) - 1); time.sleep(0.3); return show_status()
+    if cmd in ("volume", "vol"):
+        if not rest:
+            st = call("status").get("state", {})
+            print("%d%%%s" % (round(st.get("volume", 0)), "  (muted)" if st.get("muted") else ""))
+            return
+        arg = rest[0]
+        if arg.startswith(("+", "-")):
+            call("volumedelta", delta=float(arg))
+        else:
+            call("volume", value=float(arg))
+        time.sleep(0.2)
+        st = call("status").get("state", {})
+        print("volume %d%%" % round(st.get("volume", 0)))
+        return
+    if cmd == "mute":
+        r = call("mute")
+        print("muted" if r.get("muted") else "unmuted")
+        return
+    if cmd == "sleep":
+        m = float(rest[0]) if rest else 0
+        call("sleep", minutes=m)
+        print("sleep timer: %s" % ("%g min" % m if m else "off"))
+        return
+    if cmd == "libraries":
+        for l in call("libraries").get("libraries", []):
+            print("%s  %-12s %s" % (l["id"], l["mediaType"], l["name"]))
+        return
+    if cmd == "json":
+        print(json.dumps(call("status").get("state", {}), indent=2))
+        return
+
+    print(__doc__.strip())
+    print("""
+  abs                     status
+  abs setup [address]     point the player at a server and store an API token
+  abs signout             forget the server and delete the token
+  abs continue            list books in progress
+  abs pick                choose from in-progress and play
+  abs search <words>      search the library and play
+  abs play <itemId>       play a specific item
+  abs toggle|pause|resume|stop
+  abs ff [secs]           forward (default 30)
+  abs rw [secs]           back (default 30)
+  abs seek <secs>         jump to absolute position
+  abs next|prev           chapter navigation
+  abs chapter [n]         list chapters, or jump to one
+  abs speed [x]           show or set playback speed
+  abs volume [n|+n|-n]    show or set volume
+  abs mute                toggle mute
+  abs sleep <minutes>     sleep timer (0 to cancel)
+  abs libraries           list libraries
+  abs json                machine-readable state
+  abs quit                stop playback and shut the daemon down""")
+
+
+if __name__ == "__main__":
+    main()

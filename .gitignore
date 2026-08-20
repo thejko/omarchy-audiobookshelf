@@ -1,0 +1,4 @@
+# Nothing generated lives here. Keep the folder exactly as the plugin ships,
+# because the marketplace validates the repo root as the plugin.
+*.pyc
+__pycache__/

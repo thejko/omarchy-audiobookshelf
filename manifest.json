@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.thejko.audiobookshelf",
+  "name": "Audiobookshelf Player",
+  "version": "1.0.0",
+  "author": "thejko",
+  "license": "MIT",
+  "description": "Listen to your Audiobookshelf library from the bar, with artwork, chapters, speed, and a sleep timer. Progress syncs back to the server, so a phone app picks up where you stopped. Set it up in the panel with your server address and an API token.",
+  "kinds": [
+    "service",
+    "bar-widget",
+    "panel"
+  ],
+  "activation": "on-demand",
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml",
+    "panel": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Audiobookshelf Player",
+    "description": "Now-playing audiobook with artwork, chapters, playback speed, and a sleep timer.",
+    "category": "Media",
+    "aliases": [
+      "audiobookshelf",
+      "audiobook",
+      "abs",
+      "books"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "center",
+    "defaults": {
+      "skipSeconds": 30,
+      "showTitle": "On",
+      "maxTitleWidth": 180
+    },
+    "schema": [
+      {
+        "key": "skipSeconds",
+        "type": "integer",
+        "label": "Skip button size",
+        "min": 5,
+        "max": 120,
+        "step": 5,
+        "defaultValue": 30,
+        "description": "Seconds the back and forward buttons jump."
+      },
+      {
+        "key": "showTitle",
+        "type": "enum",
+        "label": "Show book title in bar",
+        "options": [
+          "On",
+          "Off"
+        ],
+        "defaultValue": "On"
+      },
+      {
+        "key": "maxTitleWidth",
+        "type": "integer",
+        "label": "Maximum title width",
+        "min": 60,
+        "max": 400,
+        "step": 10,
+        "defaultValue": 180,
+        "description": "Pixels. Only applies to a horizontal bar."
+      }
+    ]
+  }
+}
