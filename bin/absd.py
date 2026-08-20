@@ -452,6 +452,13 @@ class Daemon:
     # ---------- book loading ----------
 
     def build_edl(self, session):
+        """Stitch every track into one virtual stream.
+
+        mpv's position is then the book position, so nothing downstream needs
+        offset math. Each part carries !delay_open so mpv opens a track only
+        when playback reaches it: without it, a 94-part 34-hour book takes 18
+        seconds to start against 0.1 seconds with it.
+        """
         lines = ["# mpv EDL v0"]
         rates = set()
         for t in session["audioTracks"]:
