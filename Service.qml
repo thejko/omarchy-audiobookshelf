@@ -4,7 +4,8 @@ import Quickshell.Io
 
 // Shared state for the bar widget and the player panel. All playback and all
 // Audiobookshelf traffic belong to the abs daemon; this is a thin client over
-// its JSON-lines control socket, so the token never enters the shell process.
+// its JSON-lines control socket. Nothing the daemon sends carries the API
+// token, so it never enters the shell process in any form.
 Item {
   id: root
 
@@ -175,10 +176,20 @@ Item {
     send("signout", {}, function () { root.continueItems = [] })
   }
 
+  // Covers arrive as paths to files the daemon has already fetched, never as
+  // addresses with a credential in them, so nothing here has to be trusted
+  // with the token or kept out of the image cache.
+  function withCovers(items) {
+    return items.map(function (item) {
+      item.cover = item.cover ? "file://" + String(item.cover) : ""
+      return item
+    })
+  }
+
   function refreshContinue() {
     if (!configured) return
     send("continue", {}, function (msg) {
-      if (msg && msg.ok && msg.items) root.continueItems = msg.items
+      if (msg && msg.ok && msg.items) root.continueItems = root.withCovers(msg.items)
     })
   }
 

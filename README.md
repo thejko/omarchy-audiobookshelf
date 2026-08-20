@@ -45,8 +45,11 @@ Widget settings live in `~/.config/omarchy/shell.json`: `skipSeconds`,
 
 ## Dependencies
 
-`python3` with only the standard library, `mpv`, and `ffprobe` from `ffmpeg`.
-No Python packages, no build step, and nothing fetched at install time.
+`python3` with only the standard library and `mpv`. `ffprobe` from `ffmpeg` is
+used for one thing: reading the sample rate of a book split into mp3 files,
+which Audiobookshelf does not report for that format. Without it those books
+still play, but they take several seconds to start instead of a fraction of
+one. No Python packages, no build step, and nothing fetched at install time.
 
 ## What it runs, and what it can reach
 
@@ -58,8 +61,12 @@ enter.
 
 Your API token is stored in `~/.config/abs/config` at mode 600, and only when
 you press Connect. It travels to the daemon over the socket rather than as a
-command-line argument, so it never appears in a process list, and nothing reads
-it back out.
+command-line argument, and it stops there: the daemon is the only thing that
+holds it. mpv is given a bearer header over its own IPC socket, so the playback
+EDL under `$XDG_RUNTIME_DIR` carries bare addresses. Cover art reaches the bar
+widget as a path to a file the daemon has already fetched, so the shell never
+handles a credential either. `ffprobe`, on the one path that still runs it, is
+handed a local file. Nothing reads the token back out.
 
 `bin/abs-mini-geom` calls `hyprctl` to float and place the mini player window,
 because a plugin cannot ship a Hyprland window rule. It touches that one window.

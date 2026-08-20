@@ -5,8 +5,14 @@ Owns one mpv process and one Audiobookshelf playback session, keeps the two in
 sync, and exposes a JSON-lines control socket for the CLI and the Quickshell
 plugin. mpv sees the whole book as a single continuous stream via a lazy EDL,
 so mpv's position is the book position and no offset math is needed anywhere.
+
+The API token stays inside this process. Nothing it writes, spawns, or answers
+carries the credential: mpv gets a bearer header over its own IPC socket, the
+EDL and the cover addresses the shell sees are bare, and any helper the daemon
+runs is handed a local path.
 """
 
+import concurrent.futures
 import json
 import os
 import socket
@@ -34,9 +40,35 @@ MIME_TYPES = [
     "audio/x-m4b", "audio/x-m4a", "audio/ogg", "audio/opus", "audio/wav",
 ]
 
+# Every container an audiobook turns up in reports its audio time base as
+# 1/sample_rate, except mp3, which always says 1/14112000. A denominator
+# outside this set is describing the container, not the audio.
+SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000,
+                44100, 48000, 64000, 88200, 96000, 176400, 192000)
+
 
 def log(*a):
     print("[absd]", *a, file=sys.stderr, flush=True)
+
+
+def rate_from_timebase(timebase):
+    """Sample rate from an Audiobookshelf audio time base, or None."""
+    try:
+        num, den = str(timebase).split("/")
+        if int(num) == 1 and int(den) in SAMPLE_RATES:
+            return int(den)
+    except (AttributeError, ValueError):
+        pass
+    return None
+
+
+def write_private(path, data):
+    """Write a file nobody but the user can open, and return its path."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb" if isinstance(data, bytes) else "w") as fh:
+        fh.write(data)
+    os.chmod(path, 0o600)
+    return path
 
 
 def load_config():
@@ -130,7 +162,22 @@ class Abs:
         return self._req("POST", path, body, timeout=timeout)
 
     def track_url(self, content_url):
-        return self.base + content_url + "?token=" + urllib.parse.quote(self.token)
+        """The address of a track, with no credential in it.
+
+        This goes into the EDL and to anything downstream. mpv authenticates
+        with the bearer header the daemon sets over mpv's IPC socket, so the
+        token stays in this process instead of riding in a query string
+        through a file, a process list, or another program's memory.
+        """
+        return self.base + content_url
+
+    def head_bytes(self, content_url, length, offset=0):
+        """Read the front of a track, authenticated by header."""
+        req = urllib.request.Request(self.base + content_url)
+        req.add_header("Authorization", "Bearer " + self.token)
+        req.add_header("Range", "bytes=%d-%d" % (offset, offset + length - 1))
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.read()
 
     def open_session(self, item_id, episode_id=None):
         path = "/api/items/%s/play" % item_id
@@ -165,7 +212,7 @@ class Abs:
             }
         return self.post("/api/session/%s/close" % sid, body, timeout=12)
 
-    def cover(self, item_id):
+    def cover(self, item_id, timeout=20):
         """Download the cover once and return a local path, or None."""
         os.makedirs(COVERS, exist_ok=True)
         path = os.path.join(COVERS, "%s.jpg" % item_id)
@@ -175,7 +222,7 @@ class Abs:
             req = urllib.request.Request(
                 self.base + "/api/items/%s/cover?format=jpeg" % item_id)
             req.add_header("Authorization", "Bearer " + self.token)
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 data = r.read()
             if not data:
                 return None
@@ -418,10 +465,25 @@ class Daemon:
             log("could not connect to mpv IPC")
             return False
         self.mpv.on_event = self.on_mpv_event
+        self.apply_auth()
         for i, prop in enumerate(
                 ["time-pos", "pause", "speed", "eof-reached", "volume", "mute"], start=1):
             self.mpv.observe(i, prop)
         return True
+
+    def apply_auth(self):
+        """Hand mpv the bearer header over its IPC socket.
+
+        The EDL carries bare addresses, so this is what makes them play. It
+        goes over the socket rather than on mpv's command line for the same
+        reason the token reaches this daemon over a socket: a command line is
+        readable by every process on the machine, and a running mpv would
+        publish the credential to anyone who ran `ps`.
+        """
+        if not self.mpv:
+            return
+        self.mpv.set("http-header-fields",
+                     ["Authorization: Bearer " + self.token] if self.token else [])
 
     def on_mpv_event(self, msg):
         ev = msg.get("event")
@@ -458,14 +520,11 @@ class Daemon:
         offset math. Each part carries !delay_open so mpv opens a track only
         when playback reaches it: without it, a 94-part 34-hour book takes 18
         seconds to start against 0.1 seconds with it.
+
+        The addresses are bare. mpv reaches them with the bearer header set
+        over its IPC socket, so this file holds no credential.
         """
         lines = ["# mpv EDL v0"]
-        rates = set()
-        for t in session["audioTracks"]:
-            codec = t.get("codec") or "mp3"
-            ch = t.get("channels") or 2
-            rates.add((codec, ch))
-        # Probe one track for the sample rate; ABS does not report it.
         sr = self.probe_samplerate(session["audioTracks"][0])
         for t in session["audioTracks"]:
             url = self.abs.track_url(t["contentUrl"])
@@ -475,23 +534,51 @@ class Daemon:
                 lines.append("!delay_open,media_type=audio,codec=%s,samplerate=%d,channels=%d"
                              % (codec, sr, ch))
             lines.append("%%%d%%%s,0,%.6f" % (len(url), url, float(t["duration"])))
-        path = os.path.join(RUNDIR, "book.edl")
-        with open(path, "w") as fh:
-            fh.write("\n".join(lines) + "\n")
-        return path
+        return write_private(os.path.join(RUNDIR, "book.edl"),
+                             "\n".join(lines) + "\n")
 
     def probe_samplerate(self, track):
+        """The sample rate !delay_open needs, without leaking the token.
+
+        The play session already carries it for every container but mp3. For
+        those, the daemon reads the front of the file itself and hands ffprobe
+        a local path: an address with the token in it would sit in argv, where
+        every process on the machine can read it, and in the exception text
+        the log would keep if the probe timed out.
+        """
+        rate = rate_from_timebase(track.get("timeBase"))
+        if rate:
+            return rate
+        return self.probe_head(track)
+
+    def probe_head(self, track, span=1 << 20):
+        path = os.path.join(RUNDIR, "probe.tmp")
         try:
+            data = self.abs.head_bytes(track["contentUrl"], span)
+            if data[:3] == b"ID3" and len(data) >= 10:
+                # An ID3 tag longer than the window, usually cover art, would
+                # hide every audio frame from ffprobe. Read again past it.
+                size = 0
+                for byte in data[6:10]:
+                    size = (size << 7) | (byte & 0x7F)
+                if 10 + size >= len(data):
+                    data = self.abs.head_bytes(track["contentUrl"], span, 10 + size)
+            write_private(path, data)
             out = subprocess.run(
                 ["ffprobe", "-v", "error", "-select_streams", "a:0",
-                 "-show_entries", "stream=sample_rate", "-of", "csv=p=0",
-                 self.abs.track_url(track["contentUrl"])],
+                 "-show_entries", "stream=sample_rate", "-of", "csv=p=0", path],
                 capture_output=True, text=True, timeout=25)
+            # csv=p=0 leaves a trailing comma, so int() on the raw line throws.
             first = out.stdout.strip().splitlines()[0]
             return int(first.split(",")[0].strip())
         except Exception as e:
             log("samplerate probe failed, falling back to eager EDL:", e)
             return None
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
     def write_chapters(self, chapters):
         out = [";FFMETADATA1"]
@@ -569,6 +656,11 @@ class Daemon:
             return False, str(e)
 
     def restart_mpv_with(self, edl, opts):
+        """Restart for a build whose loadfile ignores the options argument.
+
+        The options go on the command line but the book does not: mpv comes up
+        idle so the header is in place before any stream opens.
+        """
         try:
             if self.proc:
                 self.proc.terminate()
@@ -585,15 +677,16 @@ class Daemon:
                "--input-ipc-server=" + MPV_SOCK]
         for k, v in opts.items():
             cmd.append("--%s=%s" % (k, v))
-        cmd.append(edl)
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, start_new_session=True)
         self.mpv = Mpv(MPV_SOCK)
         self.mpv.connect()
         self.mpv.on_event = self.on_mpv_event
+        self.apply_auth()
         for i, prop in enumerate(
                 ["time-pos", "pause", "speed", "eof-reached", "volume", "mute"], start=1):
             self.mpv.observe(i, prop)
+        self.mpv.command("loadfile", edl, "replace")
 
     # ---------- progress sync ----------
 
@@ -673,7 +766,7 @@ class Daemon:
 
         if cmd == "continue":
             d = self.abs.get("/api/me/items-in-progress")
-            return {"ok": True, "items": [self.brief(i) for i in d.get("libraryItems", [])]}
+            return {"ok": True, "items": self.briefs(d.get("libraryItems", []))}
 
         if cmd == "libraries":
             d = self.abs.get("/api/libraries")
@@ -691,7 +784,7 @@ class Daemon:
             d = self.abs.get("/api/libraries/%s/search?q=%s&limit=25"
                              % (lib, urllib.parse.quote(q)))
             items = [r["libraryItem"] for r in (d.get("book") or [])]
-            return {"ok": True, "items": [self.brief(i) for i in items]}
+            return {"ok": True, "items": self.briefs(items)}
 
         if cmd == "recent":
             lib = a.get("library")
@@ -701,7 +794,7 @@ class Daemon:
                 lib = (books or libs)[0]["id"]
             d = self.abs.get("/api/libraries/%s/items?limit=%d&sort=addedAt&desc=1"
                              % (lib, int(a.get("limit", 40))))
-            return {"ok": True, "items": [self.brief(i) for i in d.get("results", [])]}
+            return {"ok": True, "items": self.briefs(d.get("results", []))}
 
         if cmd == "play":
             ok, err = self.play_item(a["itemId"], a.get("episodeId"))
@@ -826,6 +919,8 @@ class Daemon:
         with self.lock:
             self.base, self.token = url, token
             self.abs = probe
+        # A running mpv still holds the old header.
+        self.apply_auth()
         log("configured for", url, "as", me.get("username") or "?")
         self.push_state()
         return {"ok": True, "user": me.get("username") or ""}
@@ -845,6 +940,7 @@ class Daemon:
             self.paused = True
             self.base = self.token = None
             self.abs = None
+        self.apply_auth()
         try:
             os.unlink(CONFIG)
         except FileNotFoundError:
@@ -852,7 +948,7 @@ class Daemon:
         self.push_state()
         return {"ok": True}
 
-    def brief(self, item):
+    def brief(self, item, cover=None):
         media = item.get("media") or {}
         meta = media.get("metadata") or {}
         return {
@@ -860,9 +956,34 @@ class Daemon:
             "title": meta.get("title") or "",
             "author": meta.get("authorName") or "",
             "duration": media.get("duration") or 0,
-            "cover": self.base + "/api/items/%s/cover?format=jpeg&token=%s" % (
-                item.get("id"), urllib.parse.quote(self.token)),
+            "cover": cover or "",
         }
+
+    def briefs(self, items):
+        """Describe a list of books for the shell, artwork included.
+
+        A cover address with the token in its query string would put the
+        credential inside the Quickshell process and into whatever it caches
+        or logs, so the daemon fetches the art itself and passes a path to the
+        file instead. Already-cached covers come back immediately; a slow
+        server costs the list its artwork, not its books.
+        """
+        items = [i for i in items if i.get("id")]
+        if not items:
+            return []
+        covers = {}
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        try:
+            jobs = {i["id"]: pool.submit(self.abs.cover, i["id"], 8) for i in items}
+            deadline = time.time() + 12.0
+            for item_id, job in jobs.items():
+                try:
+                    covers[item_id] = job.result(timeout=max(0.0, deadline - time.time()))
+                except Exception:
+                    covers[item_id] = None
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return [self.brief(i, covers.get(i["id"])) for i in items]
 
     # ---------- server ----------
 
